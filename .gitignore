@@ -1,0 +1,4 @@
+/target/
+.alfred/
+*.log
+.DS_Store

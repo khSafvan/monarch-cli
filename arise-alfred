@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Prefer uv-managed vllm on PATH if present, falling back cleanly to llama-server.
+if [ -d "$HOME/.local/share/uv/tools/vllm/bin" ]; then
+  export PATH="$HOME/.local/share/uv/tools/vllm/bin:$PATH"
+fi
+
+export ALFRED_RUNTIME="${ALFRED_RUNTIME:-vllm}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+exec "$SCRIPT_DIR/arise" "$@"
