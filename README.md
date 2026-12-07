@@ -12,7 +12,7 @@ Fast Rust terminal coding agent for local LLMs.
 ## Install / Update
 
 ```bash
-git clone <your-repo-url> monarch-cli && cd monarch-cli && ./install.sh
+git clone https://github.com/khSafvan/monarch-cli.git && cd monarch-cli && ./install.sh
 ```
 
 Update:
