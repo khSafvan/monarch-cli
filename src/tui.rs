@@ -26,8 +26,9 @@ use crate::agent::{
     discover_backend, prune_old_tool_outputs, run_turn, web_search,
 };
 use crate::backend::{
-    ManagedLlamaServer, PreferredRuntime, calculate_safe_context, data_dir, detect_vram_gb,
-    find_local_ggufs, load_config, pick_default_gguf, rank_ggufs, save_config, save_mode,
+    KNOWN_ENV_KEYS, ManagedLlamaServer, PreferredRuntime, calculate_safe_context, data_dir,
+    detect_free_ram_gb, detect_free_vram_gb, detect_vram_gb, find_local_ggufs, load_config,
+    load_env_overrides, pick_default_gguf, rank_ggufs, save_config, save_env_overrides, save_mode,
     scan_pc_ggufs,
 };
 use crate::commands::{
@@ -52,7 +53,10 @@ enum LogEntry {
     Neofetch {
         state_str: String,
         model: String,
+        backend: String,
+        context: String,
         hardware: String,
+        mode_str: String,
         kb: String,
         web: String,
         cwd: String,
@@ -170,6 +174,11 @@ enum Overlay {
         personas: Vec<Persona>,
         filter: String,
         cursor: usize,
+    },
+    EnvEditor {
+        entries: Vec<(String, String, bool)>,
+        cursor: usize,
+        editing: Option<(String, String)>,
     },
     Approval {
         tool_name: String,
@@ -1050,6 +1059,81 @@ impl AppState {
                     self.trigger_session_title();
                 }
             }
+            "/session-delete" => {
+                if arg.is_empty() {
+                    if self.busy {
+                        self.push_log(LogEntry::Warn(
+                            "! Cancel the active turn before deleting the current session.".into(),
+                        ));
+                        return;
+                    }
+                    let cur_path = sessions_dir().join(format!("{}.json", self.session_id));
+                    if cur_path.exists() {
+                        let _ = std::fs::remove_file(&cur_path);
+                    }
+                    self.messages = vec![ChatMessage::system(build_system_prompt_with_persona(
+                        self.mode,
+                        &self.workspace,
+                        self.persona.as_ref(),
+                    ))];
+                    self.last_prompt_tokens = 0;
+                    self.last_completion_tokens = 0;
+                    self.session_id = Local::now().format("%Y%m%d-%H%M%S").to_string();
+                    self.session_title.clear();
+                    self.push_log(LogEntry::Info("✓ Deleted current session.".into()));
+                    return;
+                }
+                let sessions = self.build_session_summaries();
+                if sessions.is_empty() {
+                    self.push_log(LogEntry::Dim("* No saved sessions yet.".into()));
+                    return;
+                }
+                if let Ok(idx) = arg.parse::<usize>() {
+                    if idx >= 1 && idx <= sessions.len() {
+                        let target = &sessions[idx - 1];
+                        let _ = std::fs::remove_file(&target.path);
+                        if target.is_current {
+                            self.session_title.clear();
+                        }
+                        self.push_log(LogEntry::Info(format!(
+                            "✓ Deleted session \"{}\".",
+                            target.title
+                        )));
+                    } else {
+                        self.push_log(LogEntry::Warn(format!(
+                            "! Invalid session index {idx} (1..{}).",
+                            sessions.len()
+                        )));
+                    }
+                    return;
+                }
+                let q = arg.to_lowercase();
+                let matches: Vec<&SessionSummary> = sessions
+                    .iter()
+                    .filter(|s| {
+                        s.title.to_lowercase().contains(&q) || s.id.to_lowercase().contains(&q)
+                    })
+                    .collect();
+                if matches.len() == 1 {
+                    let target = matches[0];
+                    let _ = std::fs::remove_file(&target.path);
+                    if target.is_current {
+                        self.session_title.clear();
+                    }
+                    self.push_log(LogEntry::Info(format!(
+                        "✓ Deleted session \"{}\".",
+                        target.title
+                    )));
+                } else if matches.len() > 1 {
+                    self.overlay = Overlay::SessionPicker {
+                        sessions,
+                        filter: arg.to_string(),
+                        cursor: 0,
+                    };
+                } else {
+                    self.push_log(LogEntry::Warn(format!("! No session matching '{arg}'.")));
+                }
+            }
             "/sessions" => {
                 let sessions = self.build_session_summaries();
                 if sessions.is_empty() {
@@ -1121,6 +1205,40 @@ impl AppState {
                     self.push_log(LogEntry::Warn(format!(
                         "! Unknown persona '{arg}'. Use /persona to list presets."
                     )));
+                }
+            }
+            "/env" => {
+                if arg.is_empty() {
+                    self.overlay = Overlay::EnvEditor {
+                        entries: build_env_entries(),
+                        cursor: 0,
+                        editing: None,
+                    };
+                } else if let Some(rest) = arg.strip_prefix("unset ") {
+                    let key = rest.trim();
+                    if key.is_empty() {
+                        self.push_log(LogEntry::Warn("! Usage: /env unset <KEY>".into()));
+                    } else {
+                        match remove_env_override(key) {
+                            Ok(()) => self.push_log(LogEntry::Info(format!("✓ Removed env var {key}"))),
+                            Err(e) => self.push_log(LogEntry::Err(format!("! {e}"))),
+                        }
+                    }
+                } else if let Some((k, v)) = arg.split_once('=') {
+                    let key = k.trim();
+                    let val = v.trim();
+                    if key.is_empty() {
+                        self.push_log(LogEntry::Warn("! Env key cannot be empty.".into()));
+                    } else {
+                        match set_env_override(key, val) {
+                            Ok(()) => self.push_log(LogEntry::Info(format!("✓ Set {key}={val}"))),
+                            Err(e) => self.push_log(LogEntry::Err(format!("! {e}"))),
+                        }
+                    }
+                } else {
+                    self.push_log(LogEntry::Warn(
+                        "! Usage: /env | /env KEY=VALUE | /env unset KEY".into(),
+                    ));
                 }
             }
             "/copy" => {
@@ -1355,7 +1473,7 @@ impl AppState {
             let pruned = prune_old_tool_outputs(&mut self.messages, 6);
             if pruned > 0 {
                 self.push_log(LogEntry::Dim(format!(
-                    "  ✂ [compact] pruned {pruned} old tool observations"
+                    "  * [compact] pruned {pruned} old tool observations"
                 )));
             }
         }
@@ -1380,7 +1498,7 @@ impl AppState {
                 .map(|k| k.format_context(&raw, top_k, 2400))
                 .unwrap_or_default();
             if !ctx.is_empty() {
-                self.push_log(LogEntry::Dim("  ⚡ [rag] local knowledge injected".into()));
+                self.push_log(LogEntry::Dim("  * [rag] local knowledge injected".into()));
                 llm_prompt = format!("{llm_prompt}\n\n<local_knowledge>\n{ctx}\n</local_knowledge>");
             }
         }
@@ -1567,9 +1685,18 @@ pub async fn run_tui(cfg: AppConfig) -> Result<i32, String> {
                 .and_then(|p| p.file_name().and_then(|s| s.to_str()).map(str::to_string))
         })
         .unwrap_or_else(|| "auto-detecting...".into());
-    let vram = detect_vram_gb()
-        .map(|v| format!("{v:.2} GiB VRAM · Vulkan"))
-        .unwrap_or_else(|| "CPU / RAM".into());
+    let hw = match (detect_free_vram_gb(), detect_vram_gb(), detect_free_ram_gb()) {
+        (Some(free_v), Some(tot_v), Some(free_r)) => {
+            format!("{free_v:.1}/{tot_v:.1} GiB VRAM · {free_r:.1} GiB RAM free")
+        }
+        (Some(free_v), Some(tot_v), None) => format!("{free_v:.1}/{tot_v:.1} GiB VRAM free"),
+        (_, _, Some(free_r)) => format!("CPU · {free_r:.1} GiB RAM free"),
+        _ => "CPU / RAM".into(),
+    };
+    let mode_lbl = match &state.persona {
+        Some(p) => format!("{} ({})", p.name, state.mode.name()),
+        None => state.mode.name().to_string(),
+    };
     let (docs, chunks) = state.kb.lock().map(|k| k.stats()).unwrap_or((0, 0));
     let rag_lbl = if state.rag_enabled { "on" } else { "off" };
     let web_lbl = if std::env::var("SEARXNG_URL").map(|s| !s.trim().is_empty()).unwrap_or(false) {
@@ -1581,10 +1708,22 @@ pub async fn run_tui(cfg: AppConfig) -> Result<i32, String> {
         .ok()
         .and_then(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()))
         .unwrap_or_else(|| ".".into());
+    let backend_lbl = if let Some(u) = &state.requested_base_url {
+        format!("external ({u})")
+    } else {
+        match state.runtime {
+            PreferredRuntime::Vllm => "vllm (fallback: llama-server)".into(),
+            PreferredRuntime::LlamaServer => "llama-server".into(),
+            PreferredRuntime::Auto => "auto (vllm / llama-server)".into(),
+        }
+    };
     state.push_log(LogEntry::Neofetch {
         state_str: "Connecting to local LLM...".into(),
         model: initial_model,
-        hardware: vram,
+        backend: backend_lbl,
+        context: format!("{} tokens (auto)", state.ctx_size),
+        hardware: hw,
+        mode_str: mode_lbl,
         kb: format!("{docs} docs / {chunks} chunks (RAG {rag_lbl})"),
         web: web_lbl.into(),
         cwd,
@@ -1615,6 +1754,11 @@ pub async fn run_tui(cfg: AppConfig) -> Result<i32, String> {
 
     enable_raw_mode().map_err(|e| e.to_string())?;
     let mut current_h = 4u16;
+    let term_h = crossterm::terminal::size().map(|(_, h)| h).unwrap_or(24);
+    let _ = crossterm::execute!(
+        io::stdout(),
+        crossterm::cursor::MoveTo(0, term_h.saturating_sub(current_h))
+    );
     let mut terminal = Terminal::with_options(
         CrosstermBackend::new(io::stdout()),
         TerminalOptions {
@@ -1669,7 +1813,10 @@ fn entries_to_lines(entries: Vec<LogEntry>, in_code: &mut bool) -> Vec<Line<'sta
             LogEntry::Neofetch {
                 state_str,
                 model,
+                backend,
+                context,
                 hardware,
+                mode_str,
                 kb,
                 web,
                 cwd,
@@ -1685,12 +1832,14 @@ fn entries_to_lines(entries: Vec<LogEntry>, in_code: &mut bool) -> Vec<Line<'sta
                     "                     ",
                     "                     ",
                     "                     ",
+                    "                     ",
+                    "                     ",
                 ];
                 let info = [
                     vec![
                         Span::styled("✦ Monarch ", Style::default().fg(Color::LightCyan).add_modifier(Modifier::BOLD)),
                         Span::styled(format!("v{}", env!("CARGO_PKG_VERSION")), Style::default().fg(Color::DarkGray)),
-                        Span::styled("  🎩 At your service, sir.", Style::default().fg(Color::DarkGray)),
+                        Span::styled("  Shadow Monarch", Style::default().fg(Color::DarkGray)),
                     ],
                     vec![Span::styled("──────────────────────────────────────", Style::default().fg(Color::DarkGray))],
                     vec![
@@ -1702,8 +1851,20 @@ fn entries_to_lines(entries: Vec<LogEntry>, in_code: &mut bool) -> Vec<Line<'sta
                         Span::styled(model, Style::default().fg(Color::LightGreen)),
                     ],
                     vec![
+                        Span::styled("Backend   ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+                        Span::styled(backend, Style::default().fg(Color::Magenta)),
+                    ],
+                    vec![
+                        Span::styled("Context   ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+                        Span::styled(context, Style::default().fg(Color::LightCyan)),
+                    ],
+                    vec![
                         Span::styled("Hardware  ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
                         Span::raw(hardware),
+                    ],
+                    vec![
+                        Span::styled("Mode      ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+                        Span::styled(mode_str, Style::default().fg(Color::Green)),
                     ],
                     vec![
                         Span::styled("KB / RAG  ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
@@ -1716,10 +1877,6 @@ fn entries_to_lines(entries: Vec<LogEntry>, in_code: &mut bool) -> Vec<Line<'sta
                     vec![
                         Span::styled("CWD       ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
                         Span::styled(cwd, Style::default().fg(Color::DarkGray)),
-                    ],
-                    vec![
-                        Span::styled("Try       ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-                        Span::styled("/help · Ctrl+O models · Ctrl+K commands", Style::default().fg(Color::DarkGray)),
                     ],
                 ];
                 lines.push(Line::from(""));
@@ -1743,7 +1900,8 @@ fn desired_inline_height(state: &AppState, term_h: u16) -> u16 {
         Overlay::ModelPicker { .. }
         | Overlay::CommandPalette { .. }
         | Overlay::SessionPicker { .. }
-        | Overlay::PersonaPicker { .. } => 16,
+        | Overlay::PersonaPicker { .. }
+        | Overlay::EnvEditor { .. } => 16,
         Overlay::Approval { .. } => 9,
         Overlay::None => {
             if state.input.starts_with('/') && !state.input.contains(' ') {
@@ -1805,6 +1963,10 @@ async fn event_loop(
         let want_h = desired_inline_height(state, term_h);
         if want_h != *current_h {
             let _ = terminal.clear();
+            let _ = crossterm::execute!(
+                io::stdout(),
+                crossterm::cursor::MoveTo(0, term_h.saturating_sub(want_h))
+            );
             *terminal = Terminal::with_options(
                 CrosstermBackend::new(io::stdout()),
                 TerminalOptions {
@@ -1881,15 +2043,15 @@ fn handle_bg_event(state: &mut AppState, ev: BgEvent) {
         BgEvent::TurnTool { name, label } => {
             state.stream_buf.clear();
             let (icon, tag, note) = match name.as_str() {
-                "web_search" => ("🌐", "search", "searching web..."),
-                "fetch_webpage" => ("📄", "fetch", "reading page..."),
-                "search_knowledge" => ("🧠", "kb", "searching KB..."),
-                "read_file" => ("📖", "read", "reading file..."),
-                "edit_file" => ("✏", "edit", "editing file..."),
-                "write_file" => ("📝", "write", "writing file..."),
-                "list_dir" | "find_files" | "grep_search" => ("🔍", "scan", "searching files..."),
-                "run_command" => ("💻", "shell", "running command..."),
-                other => ("⚙", other, "running tool..."),
+                "web_search" => ("~", "search", "searching web..."),
+                "fetch_webpage" => ("+", "fetch", "reading page..."),
+                "search_knowledge" => ("?", "kb", "searching KB..."),
+                "read_file" => (">", "read", "reading file..."),
+                "edit_file" => ("*", "edit", "editing file..."),
+                "write_file" => ("*", "write", "writing file..."),
+                "list_dir" | "find_files" | "grep_search" => ("/", "scan", "searching files..."),
+                "run_command" => ("$", "shell", "running command..."),
+                other => ("#", other, "running tool..."),
             };
             if state.busy && state.status_note != "cancelling..." {
                 state.status_note = note.to_string();
@@ -1926,7 +2088,7 @@ fn handle_bg_event(state: &mut AppState, ev: BgEvent) {
                 && state.current_context_tokens() * 100 / state.ctx_size >= 78
             {
                 state.push_log(LogEntry::Dim(
-                    "  ✂ [compact] context >= 78%, auto-compacting older turns...".into(),
+                    "  * [compact] context >= 78%, auto-compacting older turns...".into(),
                 ));
                 state.trigger_compaction();
             }
@@ -2016,6 +2178,43 @@ fn handle_bg_event(state: &mut AppState, ev: BgEvent) {
             state.push_log(LogEntry::Err(format!("! Session title failed: {e}")));
         }
     }
+}
+
+fn build_env_entries() -> Vec<(String, String, bool)> {
+    let saved = load_env_overrides();
+    let mut keys: Vec<String> = KNOWN_ENV_KEYS.iter().map(|s| (*s).to_string()).collect();
+    for k in saved.keys() {
+        if !keys.iter().any(|existing| existing == k) {
+            keys.push(k.clone());
+        }
+    }
+    keys.into_iter()
+        .map(|k| {
+            let is_saved = saved.contains_key(&k);
+            let val = saved
+                .get(&k)
+                .cloned()
+                .or_else(|| std::env::var(&k).ok())
+                .unwrap_or_default();
+            (k, val, is_saved)
+        })
+        .collect()
+}
+
+fn set_env_override(key: &str, val: &str) -> Result<(), String> {
+    let mut map = load_env_overrides();
+    map.insert(key.to_string(), val.to_string());
+    save_env_overrides(&map)?;
+    unsafe { std::env::set_var(key, val) };
+    Ok(())
+}
+
+fn remove_env_override(key: &str) -> Result<(), String> {
+    let mut map = load_env_overrides();
+    map.remove(key);
+    save_env_overrides(&map)?;
+    unsafe { std::env::remove_var(key) };
+    Ok(())
 }
 
 fn move_list_cursor(cursor: &mut usize, len: usize, code: KeyCode) -> bool {
@@ -2194,6 +2393,9 @@ fn handle_key(state: &mut AppState, key: KeyEvent) {
                 {
                     if let Some(target) = filtered.get(*cursor) {
                         let _ = std::fs::remove_file(&target.path);
+                        if target.is_current {
+                            state.session_title.clear();
+                        }
                         let p = target.path.clone();
                         sessions.retain(|s| s.path != p);
                         let rem_filtered = filtered.len().saturating_sub(1);
@@ -2270,6 +2472,90 @@ fn handle_key(state: &mut AppState, key: KeyEvent) {
                         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
                     filter.push(c);
                     *cursor = 0;
+                }
+                _ => {}
+            }
+            return;
+        }
+        Overlay::EnvEditor {
+            entries,
+            cursor,
+            editing,
+        } => {
+            if let Some((target_key, buf)) = editing {
+                match key.code {
+                    KeyCode::Esc => *editing = None,
+                    KeyCode::Backspace => {
+                        buf.pop();
+                    }
+                    KeyCode::Enter => {
+                        let res = if target_key.is_empty() {
+                            if let Some((k, v)) = buf.split_once('=') {
+                                let k = k.trim();
+                                let v = v.trim();
+                                if k.is_empty() {
+                                    Err("Env key cannot be empty.".to_string())
+                                } else {
+                                    set_env_override(k, v)
+                                }
+                            } else {
+                                Err("Use KEY=VALUE format.".to_string())
+                            }
+                        } else {
+                            set_env_override(target_key, buf.trim())
+                        };
+                        match res {
+                            Ok(()) => {
+                                *editing = None;
+                                *entries = build_env_entries();
+                                if *cursor >= entries.len() && !entries.is_empty() {
+                                    *cursor = entries.len() - 1;
+                                }
+                            }
+                            Err(e) => {
+                                *editing = None;
+                                state.push_log(LogEntry::Err(format!("! {e}")));
+                            }
+                        }
+                    }
+                    KeyCode::Char(c)
+                        if !key
+                            .modifiers
+                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                    {
+                        buf.push(c);
+                    }
+                    _ => {}
+                }
+                return;
+            }
+            if move_list_cursor(cursor, entries.len(), key.code) {
+                return;
+            }
+            match key.code {
+                KeyCode::Esc => state.overlay = Overlay::None,
+                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    state.overlay = Overlay::None
+                }
+                KeyCode::Enter | KeyCode::Char('e') => {
+                    if let Some((k, v, _)) = entries.get(*cursor) {
+                        *editing = Some((k.clone(), v.clone()));
+                    }
+                }
+                KeyCode::Char('a') | KeyCode::Char('+') => {
+                    *editing = Some((String::new(), String::new()));
+                }
+                KeyCode::Delete | KeyCode::Char('x')
+                    if key.code == KeyCode::Delete
+                        || key.modifiers.contains(KeyModifiers::CONTROL) =>
+                {
+                    if let Some((k, _, _)) = entries.get(*cursor).cloned() {
+                        let _ = remove_env_override(&k);
+                        *entries = build_env_entries();
+                        if *cursor >= entries.len() && !entries.is_empty() {
+                            *cursor = entries.len() - 1;
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -2941,6 +3227,85 @@ fn draw_ui(f: &mut ratatui::Frame, state: &AppState) {
                     panel_area,
                 );
             }
+            Overlay::EnvEditor {
+                entries,
+                cursor,
+                editing,
+            } => {
+                let mut items: Vec<ListItem> = Vec::new();
+                if let Some((k, buf)) = editing {
+                    let label = if k.is_empty() {
+                        "new (KEY=VALUE): ".to_string()
+                    } else {
+                        format!("set {k}= ")
+                    };
+                    items.push(ListItem::new(Line::from(vec![
+                        Span::styled(label, Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+                        Span::raw(buf.as_str()),
+                        Span::styled("_", Style::default().fg(Color::Cyan)),
+                    ])));
+                } else {
+                    items.push(ListItem::new(Line::from(vec![Span::styled(
+                        "Enter/e edit · a add KEY=VAL · Del remove · Esc close",
+                        Style::default().fg(Color::DarkGray),
+                    )])));
+                }
+                items.push(ListItem::new(Line::from("")));
+                let max_rows = panel_area.height.saturating_sub(4) as usize;
+                let win_start = if *cursor >= max_rows && max_rows > 0 {
+                    *cursor + 1 - max_rows
+                } else {
+                    0
+                };
+                for (i, (k, v, is_saved)) in entries.iter().enumerate().skip(win_start).take(max_rows.max(1)) {
+                    let arrow = if i == *cursor { "› " } else { "  " };
+                    let badge = if *is_saved { "● " } else { "  " };
+                    let shown_val = if v.is_empty() {
+                        "(unset)".to_string()
+                    } else if k.contains("KEY") || k.contains("TOKEN") || k.contains("SECRET") {
+                        "***".to_string()
+                    } else {
+                        v.clone()
+                    };
+                    items.push(ListItem::new(Line::from(vec![
+                        Span::styled(arrow, Style::default().fg(Color::Cyan)),
+                        Span::styled(badge, Style::default().fg(Color::Green)),
+                        Span::styled(
+                            format!("{:<20}", k),
+                            if i == *cursor {
+                                Style::default().add_modifier(Modifier::BOLD)
+                            } else {
+                                Style::default()
+                            },
+                        ),
+                        Span::styled(
+                            format!(" = {shown_val}"),
+                            if v.is_empty() {
+                                Style::default().fg(Color::DarkGray)
+                            } else {
+                                Style::default().fg(Color::Cyan)
+                            },
+                        ),
+                    ])));
+                }
+                let pos = if entries.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [{}/{}]", (*cursor).min(entries.len() - 1) + 1, entries.len())
+                };
+                f.render_widget(
+                    List::new(items)
+                        .block(
+                            Block::default()
+                                .title(format!(" Environment Variables{pos} "))
+                                .borders(Borders::ALL)
+                                .border_type(BorderType::Rounded)
+                                .border_style(Style::default().fg(Color::Cyan)),
+                        )
+                        .style(Style::default().bg(Color::Reset)),
+                    panel_area,
+                );
+            }
             Overlay::Approval {
                 tool_name,
                 summary,
@@ -3014,12 +3379,12 @@ fn draw_ui(f: &mut ratatui::Frame, state: &AppState) {
                         );
                     }
                 } else if !state.stream_buf.is_empty() {
-                    const WAVE: &[&str] = &["▸▹▹", "▹▸▹", "▹▹▸", "▹▹▹"];
-                    let wave = WAVE[(state.tick / 3) % WAVE.len()];
+                    const PULSE_BAR: &[&str] = &["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█", "▇", "▆", "▅", "▄", "▃", "▂"];
+                    let bar = PULSE_BAR[(state.tick / 2) % PULSE_BAR.len()];
                     let mut stream_lines: Vec<Line<'static>> = vec![Line::from(vec![
                         Span::styled("✦ ", Style::default().fg(Color::LightCyan).add_modifier(Modifier::BOLD)),
                         Span::styled("Monarch  ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-                        Span::styled(format!("{wave} streaming"), Style::default().fg(Color::DarkGray)),
+                        Span::styled(format!("{bar} streaming"), Style::default().fg(Color::DarkGray)),
                     ])];
                     let rendered = render_markdown(&state.stream_buf);
                     let max_rows = panel_area.height.saturating_sub(1) as usize;
@@ -3123,25 +3488,29 @@ fn draw_ui(f: &mut ratatui::Frame, state: &AppState) {
     };
 
     const BRAILLE: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-    const ORBIT: &[&str] = &["◐", "◓", "◑", "◒"];
-    const PULSE: &[&str] = &["◎", "◉", "●", "◉"];
+    const ARC: &[&str] = &["◜", "◠", "◝", "◞", "◡", "◟"];
+    const PIE: &[&str] = &["◴", "◷", "◶", "◵"];
     const DIAMOND: &[&str] = &["◇", "◈", "◆", "◈"];
-    const WAVE: &[&str] = &["▸▹▹", "▹▸▹", "▹▹▸", "▹▹▹"];
+    const PULSE_BAR: &[&str] = &["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█", "▇", "▆", "▅", "▄", "▃", "▂"];
+    const ARROWS: &[&str] = &[">  ", ">> ", ">>>", " >>", "  >", "   "];
+    const LINE: &[&str] = &["|", "/", "-", "\\"];
 
     let mut left_spans: Vec<Span<'_>> = if !state.status_note.is_empty() {
         let note = state.status_note.as_str();
         let (sym, color) = if note.starts_with("searching web") {
-            (PULSE[(state.tick / 3) % PULSE.len()], Color::LightBlue)
+            (PIE[(state.tick / 3) % PIE.len()], Color::LightBlue)
         } else if note.starts_with("reading page") {
-            (ORBIT[(state.tick / 3) % ORBIT.len()], Color::Magenta)
+            (ARROWS[(state.tick / 3) % ARROWS.len()], Color::Magenta)
         } else if note.starts_with("searching KB") {
             (DIAMOND[(state.tick / 3) % DIAMOND.len()], Color::LightGreen)
         } else if note.starts_with("streaming") {
-            (WAVE[(state.tick / 3) % WAVE.len()], Color::LightCyan)
+            (PULSE_BAR[(state.tick / 2) % PULSE_BAR.len()], Color::LightCyan)
         } else if note.starts_with("cancelling") {
-            ("✕", Color::LightRed)
+            ("x", Color::LightRed)
         } else if note.starts_with("connecting") || note.starts_with("loading") {
-            (ORBIT[(state.tick / 3) % ORBIT.len()], Color::Yellow)
+            (ARC[(state.tick / 2) % ARC.len()], Color::Yellow)
+        } else if note.starts_with("compacting") || note.starts_with("titling") || note.starts_with("scanning") {
+            (LINE[(state.tick / 3) % LINE.len()], Color::Cyan)
         } else {
             (BRAILLE[(state.tick / 2) % BRAILLE.len()], Color::Cyan)
         };

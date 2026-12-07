@@ -22,7 +22,7 @@ use agent::{
 };
 use backend::{
     ManagedLlamaServer, PreferredRuntime, calculate_safe_context, default_models_dir,
-    detect_vram_gb, find_local_ggufs, load_config, pick_default_gguf, rank_ggufs,
+    detect_free_vram_gb, find_local_ggufs, load_config, pick_default_gguf, rank_ggufs,
 };
 use commands::{AgentMode, format_size_gb, parse_quant};
 use personas::{
@@ -57,7 +57,7 @@ struct Cli {
     model: Option<String>,
 
     /// Context window size or 'auto' for hardware-probed sizing
-    #[arg(long = "ctx", alias = "ctx-size", env = "MONARCH_CTX_SIZE", default_value = "16384")]
+    #[arg(long = "ctx", alias = "ctx-size", env = "MONARCH_CTX_SIZE", default_value = "auto")]
     ctx_size: String,
 
     /// Do not auto-start llama-server if no server is running
@@ -138,7 +138,7 @@ enum PersonaCmd {
 
 fn resolve_ctx_arg(raw: &str, gguf: Option<&std::path::Path>) -> usize {
     if raw.trim().eq_ignore_ascii_case("auto") {
-        calculate_safe_context(gguf, detect_vram_gb())
+        calculate_safe_context(gguf, detect_free_vram_gb())
     } else {
         raw.trim().parse::<usize>().unwrap_or(16384).clamp(2048, 131072)
     }
@@ -159,7 +159,7 @@ async fn run_print_mode(cli: &Cli, persona: Option<&Persona>, prompt: &str) -> i
         .model
         .clone()
         .or_else(|| persona.and_then(|p| p.model.clone()));
-    let raw_ctx = if cli.ctx_size == "16384" {
+    let raw_ctx = if cli.ctx_size == "auto" {
         persona
             .and_then(|p| p.ctx_size.clone())
             .unwrap_or_else(|| cli.ctx_size.clone())
@@ -264,7 +264,7 @@ async fn run_list(what: ListTarget) -> i32 {
     match what {
         ListTarget::Models => {
             let ggufs = find_local_ggufs(&default_models_dir());
-            let ranked = rank_ggufs(&ggufs, detect_vram_gb(), 16384);
+            let ranked = rank_ggufs(&ggufs, detect_free_vram_gb(), 16384);
             println!("Local GGUF models ({} found):", ranked.len());
             if ranked.is_empty() {
                 println!("  (none in default/scanned dirs — run /scan inside `arise` to index)");
@@ -443,6 +443,7 @@ fn run_persona_cmd(action: PersonaCmd) -> i32 {
 
 #[tokio::main]
 async fn main() {
+    backend::apply_saved_env_overrides();
     let cli = Cli::parse();
 
     if let Some(cmd) = cli.command {
@@ -475,7 +476,7 @@ async fn main() {
         .model
         .clone()
         .or_else(|| persona.as_ref().and_then(|p| p.model.clone()));
-    let raw_ctx = if cli.ctx_size == "16384" {
+    let raw_ctx = if cli.ctx_size == "auto" {
         persona
             .as_ref()
             .and_then(|p| p.ctx_size.clone())

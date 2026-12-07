@@ -28,6 +28,45 @@ pub fn data_dir() -> PathBuf {
         .join("aisura")
 }
 
+pub const KNOWN_ENV_KEYS: &[&str] = &[
+    "MONARCH_RUNTIME",
+    "MONARCH_MODELS_DIR",
+    "MONARCH_CTX_SIZE",
+    "LOCAL_LLM_BASE_URL",
+    "LOCAL_LLM_MODEL",
+    "LOCAL_LLM_API_KEY",
+    "SEARXNG_URL",
+];
+
+pub fn env_path() -> PathBuf {
+    data_dir().join("env.json")
+}
+
+pub fn load_env_overrides() -> std::collections::BTreeMap<String, String> {
+    fs::read_to_string(env_path())
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_env_overrides(map: &std::collections::BTreeMap<String, String>) -> Result<(), String> {
+    let path = env_path();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let json = serde_json::to_string_pretty(map).map_err(|e| e.to_string())?;
+    fs::write(path, json).map_err(|e| e.to_string())
+}
+
+pub fn apply_saved_env_overrides() {
+    for (k, v) in load_env_overrides() {
+        if !k.trim().is_empty() {
+            // Safe: called at startup before spawning worker threads.
+            unsafe { std::env::set_var(k, v) };
+        }
+    }
+}
+
 pub fn config_path() -> PathBuf {
     if let Ok(p) = std::env::var("AISURA_CONFIG_PATH") {
         return PathBuf::from(p);
@@ -216,14 +255,63 @@ pub fn find_local_ggufs(models_dir: &Path) -> Vec<PathBuf> {
 
 pub fn detect_vram_gb() -> Option<f64> {
     let drm = Path::new("/sys/class/drm");
-    let entries = fs::read_dir(drm).ok()?;
-    for entry in entries.flatten() {
-        let path = entry.path().join("device/mem_info_vram_total");
-        if let Ok(raw) = fs::read_to_string(path)
-            && let Ok(bytes) = raw.trim().parse::<u64>()
-            && bytes > 0
-        {
-            return Some(bytes as f64 / (1024.0 * 1024.0 * 1024.0));
+    if let Ok(entries) = fs::read_dir(drm) {
+        for entry in entries.flatten() {
+            let path = entry.path().join("device/mem_info_vram_total");
+            if let Ok(raw) = fs::read_to_string(path)
+                && let Ok(bytes) = raw.trim().parse::<u64>()
+                && bytes > 0
+            {
+                return Some(bytes as f64 / (1024.0 * 1024.0 * 1024.0));
+            }
+        }
+    }
+    None
+}
+
+pub fn detect_free_vram_gb() -> Option<f64> {
+    let drm = Path::new("/sys/class/drm");
+    if let Ok(entries) = fs::read_dir(drm) {
+        for entry in entries.flatten() {
+            let dev = entry.path().join("device");
+            let total_path = dev.join("mem_info_vram_total");
+            if let Ok(raw_total) = fs::read_to_string(&total_path)
+                && let Ok(total_bytes) = raw_total.trim().parse::<u64>()
+                && total_bytes > 0
+            {
+                let used_bytes = fs::read_to_string(dev.join("mem_info_vram_used"))
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .unwrap_or(0);
+                let free_bytes = total_bytes.saturating_sub(used_bytes);
+                return Some(free_bytes as f64 / (1024.0 * 1024.0 * 1024.0));
+            }
+        }
+    }
+    if let Ok(out) = Command::new("nvidia-smi")
+        .args(["--query-gpu=memory.free", "--format=csv,noheader,nounits"])
+        .output()
+        && out.status.success()
+        && let Ok(s) = String::from_utf8(out.stdout)
+        && let Some(first) = s.lines().next()
+        && let Ok(mb) = first.trim().parse::<f64>()
+        && mb > 0.0
+    {
+        return Some(mb / 1024.0);
+    }
+    detect_vram_gb()
+}
+
+pub fn detect_free_ram_gb() -> Option<f64> {
+    let raw = fs::read_to_string("/proc/meminfo").ok()?;
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            let kb_str = rest.split_whitespace().next()?;
+            if let Ok(kb) = kb_str.parse::<f64>()
+                && kb > 0.0
+            {
+                return Some(kb / (1024.0 * 1024.0));
+            }
         }
     }
     None
@@ -265,21 +353,56 @@ pub fn rank_ggufs(models: &[PathBuf], vram_gb: Option<f64>, ctx_size: usize) -> 
     scored.into_iter().map(|t| t.3).collect()
 }
 
-pub fn calculate_safe_context(gguf_path: Option<&Path>, vram_gb: Option<f64>) -> usize {
-    let total_vram = vram_gb.unwrap_or(12.0);
+fn estimate_kv_gb_per_1k(model_gb: f64, model_name: &str) -> f64 {
+    let low = model_name.to_ascii_lowercase();
+    if low.contains("1b") || low.contains("2b") || low.contains("3b") || model_gb <= 3.5 {
+        0.04
+    } else if low.contains("7b") || low.contains("8b") || low.contains("9b") || model_gb <= 6.5 {
+        0.065
+    } else if low.contains("12b") || low.contains("14b") || model_gb <= 10.5 {
+        0.095
+    } else {
+        0.16
+    }
+}
+
+pub fn calculate_safe_context_from_resources(
+    gguf_path: Option<&Path>,
+    free_vram_gb: Option<f64>,
+    free_ram_gb: Option<f64>,
+) -> usize {
     let model_gb = gguf_path
         .and_then(|p| fs::metadata(p).ok())
         .map(|m| m.len() as f64 / (1024.0 * 1024.0 * 1024.0))
-        .unwrap_or(7.0);
-    let headroom_gb = 1.5;
-    let usable_gb = total_vram - model_gb - headroom_gb;
-    if usable_gb <= 0.4 {
+        .unwrap_or(6.5);
+    let model_name = gguf_path
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let kv_per_1k = estimate_kv_gb_per_1k(model_gb, model_name);
+
+    let (usable_gb, max_cap) = if let Some(vram) = free_vram_gb
+        && vram >= model_gb + 1.0
+    {
+        (vram - model_gb - 1.0, 65536usize)
+    } else if let Some(ram) = free_ram_gb {
+        let total_free = free_vram_gb.unwrap_or(0.0) + (ram - 2.5).max(0.0);
+        (total_free - model_gb - 1.5, 32768usize)
+    } else {
+        let vram = free_vram_gb.unwrap_or(12.0);
+        (vram - model_gb - 1.5, 65536usize)
+    };
+
+    if usable_gb <= 0.3 {
         return 4096;
     }
-    // With -ctk q8_0 -ctv q8_0 on ~12B GQA models, 16k ctx takes ~1.5 GB (~0.094 GB per 1k tokens)
-    let raw_ctx = ((usable_gb / 0.095) * 1024.0) as usize;
-    let clamped = raw_ctx.clamp(4096, 65536);
+    let raw_ctx = ((usable_gb / kv_per_1k) * 1024.0) as usize;
+    let clamped = raw_ctx.clamp(4096, max_cap);
     (clamped / 1024) * 1024
+}
+
+pub fn calculate_safe_context(gguf_path: Option<&Path>, vram_gb: Option<f64>) -> usize {
+    calculate_safe_context_from_resources(gguf_path, vram_gb, detect_free_ram_gb())
 }
 
 pub fn pick_default_gguf(
@@ -546,5 +669,15 @@ mod tests {
         assert!(!is_usable_gguf(Path::new("Huihui-Qwen3.5-9B-abliterated.mmproj-f16.gguf")));
         assert!(!is_usable_gguf(Path::new("downloading_qwen.gguf")));
         assert!(is_usable_gguf(Path::new("gemma-4-12B-it-QAT-Q4_0.gguf")));
+    }
+
+    #[test]
+    fn calculates_safe_context_from_free_resources() {
+        let low = calculate_safe_context_from_resources(None, Some(6.0), Some(4.0));
+        assert_eq!(low, 4096);
+        let high = calculate_safe_context_from_resources(None, Some(24.0), Some(32.0));
+        assert_eq!(high, 65536);
+        let mid = calculate_safe_context_from_resources(None, Some(10.0), Some(16.0));
+        assert!(mid >= 16384 && mid <= 65536);
     }
 }

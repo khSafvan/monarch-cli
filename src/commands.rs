@@ -162,6 +162,15 @@ pub const COMMANDS: &[CommandSpec] = &[
         details: "With no argument, asks the active LLM to title the session based on the whole conversation.\nWith an argument, sets the session title directly.",
     },
     CommandSpec {
+        name: "/session-delete",
+        usage: "/session-delete [name|#]",
+        category: "Model & Session",
+        summary: "Delete current or saved session by name/index",
+        aliases: &["/delete-session"],
+        takes_arg: false,
+        details: "With no argument, deletes the current session and resets history.\nWith a name or index, deletes that saved session from disk.",
+    },
+    CommandSpec {
         name: "/persona",
         usage: "/persona [name]",
         category: "Model & Session",
@@ -169,6 +178,15 @@ pub const COMMANDS: &[CommandSpec] = &[
         aliases: &[],
         takes_arg: false,
         details: "Opens an interactive persona picker, or switches directly with /persona <name>.",
+    },
+    CommandSpec {
+        name: "/env",
+        usage: "/env [KEY=VAL|unset KEY]",
+        category: "Model & Session",
+        summary: "Set, update, or remove environment variables",
+        aliases: &[],
+        takes_arg: false,
+        details: "Opens an interactive env var editor, or set/unset directly with /env KEY=VAL or /env unset KEY.",
     },
     CommandSpec {
         name: "/copy",
@@ -380,12 +398,12 @@ impl AgentMode {
 
     pub fn badge(self) -> &'static str {
         match self {
-            Self::Chat => "◆ chat",
-            Self::Research => "🔬 research",
-            Self::Plan => "📐 plan",
-            Self::Code => "💻 code",
-            Self::Organize => "🗂 organize",
-            Self::Auto => "⚡ auto",
+            Self::Chat => "chat",
+            Self::Research => "research",
+            Self::Plan => "plan",
+            Self::Code => "code",
+            Self::Organize => "organize",
+            Self::Auto => "auto",
         }
     }
 
