@@ -27,13 +27,13 @@ use crate::agent::{
 };
 use crate::backend::{
     KNOWN_ENV_KEYS, ManagedLlamaServer, PreferredRuntime, calculate_safe_context, data_dir,
-    detect_free_ram_gb, detect_free_vram_gb, detect_vram_gb, find_local_ggufs, load_config,
-    load_env_overrides, pick_default_gguf, rank_ggufs, save_config, save_env_overrides, save_mode,
-    scan_pc_ggufs,
+    detect_free_ram_gb, detect_free_vram_gb, detect_rebar, detect_vram_gb, find_helper_gguf,
+    find_local_ggufs, load_config, load_env_overrides, pick_default_gguf, rank_ggufs,
+    run_helper_completion, save_config, save_env_overrides, save_mode, scan_pc_ggufs,
 };
 use crate::commands::{
     AgentMode, COMMAND_CATEGORIES, COMMANDS, CommandSpec, ModelChoice, filter_slash_commands,
-    format_size_gb, fuzzy_subseq, parse_quant, resolve_slash_command,
+    format_size_gb, fuzzy_subseq, parse_quant, pretty_model_name, resolve_slash_command,
 };
 use crate::markdown::render_markdown;
 use crate::personas::{Persona, all_personas, resolve_persona};
@@ -51,14 +51,10 @@ enum LogEntry {
     Markdown(String),
     AssistantHeader,
     Neofetch {
-        state_str: String,
         model: String,
         backend: String,
         context: String,
         hardware: String,
-        mode_str: String,
-        kb: String,
-        web: String,
         cwd: String,
     },
 }
@@ -1207,6 +1203,90 @@ impl AppState {
                     )));
                 }
             }
+            "/tidy" => {
+                let (apply, raw_path) = if let Some(rest) = arg.strip_prefix("apply") {
+                    (true, rest.trim())
+                } else {
+                    (false, arg)
+                };
+                let target = if raw_path.is_empty() {
+                    self.workspace.clone()
+                } else if let Some(rest) = raw_path.strip_prefix("~/") {
+                    dirs::home_dir()
+                        .unwrap_or_else(|| self.workspace.clone())
+                        .join(rest)
+                } else {
+                    let p = PathBuf::from(raw_path);
+                    if p.is_absolute() { p } else { self.workspace.join(p) }
+                };
+                match crate::butler::plan_tidy(&target) {
+                    Ok(moves) if moves.is_empty() => {
+                        self.push_log(LogEntry::Dim(format!(
+                            "* Folder is already tidy: {}",
+                            target.display()
+                        )));
+                    }
+                    Ok(moves) if apply => match crate::butler::apply_tidy(&moves) {
+                        Ok(counts) => {
+                            let summary = counts
+                                .into_iter()
+                                .map(|(c, n)| format!("{c} ({n})"))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            self.push_log(LogEntry::Info(format!(
+                                "✓ Butler tidied {} file(s) in {}: {summary}",
+                                moves.len(),
+                                target.display()
+                            )));
+                        }
+                        Err(e) => self.push_log(LogEntry::Err(format!("! {e}"))),
+                    },
+                    Ok(moves) => {
+                        self.push_log(LogEntry::Info(format!(
+                            "Butler plan for {} ({} file(s)):",
+                            target.display(),
+                            moves.len()
+                        )));
+                        for mv in moves.iter().take(12) {
+                            let from_n = mv.from.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                            let to_n = mv.to.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                            self.push_log(LogEntry::Dim(format!(
+                                "  {from_n} -> {}/{to_n}",
+                                mv.category
+                            )));
+                        }
+                        if moves.len() > 12 {
+                            self.push_log(LogEntry::Dim(format!(
+                                "  ...and {} more",
+                                moves.len() - 12
+                            )));
+                        }
+                        let hint = if raw_path.is_empty() {
+                            "/tidy apply".to_string()
+                        } else {
+                            format!("/tidy apply {raw_path}")
+                        };
+                        self.push_log(LogEntry::Dim(format!("Run '{hint}' to apply.")));
+                    }
+                    Err(e) => self.push_log(LogEntry::Err(format!("! {e}"))),
+                }
+            }
+            "/mem-config" => match crate::backend::generate_and_save_mem_configs() {
+                Ok((path, cfgs)) => {
+                    self.push_log(LogEntry::Info(format!(
+                        "✓ Generated {} memory config(s) -> {}",
+                        cfgs.len(),
+                        path.display()
+                    )));
+                    for c in cfgs {
+                        self.push_log(LogEntry::Dim(format!(
+                            "  {} · {:.2}G · {} · ctx={} · ngl={} · kv={}",
+                            c.model, c.size_gb, c.tier, c.ctx_size, c.gpu_layers, c.kv_cache_type
+                        )));
+                    }
+                }
+                Err(e) => self.push_log(LogEntry::Err(format!("! {e}"))),
+            },
             "/env" => {
                 if arg.is_empty() {
                     self.overlay = Overlay::EnvEditor {
@@ -1390,12 +1470,14 @@ impl AppState {
             self.push_log(LogEntry::Dim("* Nothing to title yet.".into()));
             return;
         }
-        let (Some(base), Some(model)) = (self.base_url.clone(), self.model.clone()) else {
+        let helper = find_helper_gguf();
+        let main_conn = self.base_url.clone().zip(self.model.clone());
+        if helper.is_none() && main_conn.is_none() {
             self.push_log(LogEntry::Warn(
-                "! Connect a model before generating a session title.".into(),
+                "! Connect a model or install the helper GGUF before generating a session title.".into(),
             ));
             return;
-        };
+        }
         self.busy = true;
         self.status_note = "titling session...".to_string();
         let convo = self.messages[1..].to_vec();
@@ -1411,14 +1493,37 @@ impl AppState {
                 }
                 transcript.push_str(&line);
             }
+            let sys_prompt = "Summarize the whole conversation into a concise, descriptive session title (3 to 7 words, max 46 characters). Return ONLY the title text with no quotes, prefix, or markdown.";
+            let clean_title = |raw: &str| -> String {
+                let first_line = raw.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+                let cleaned = first_line
+                    .trim()
+                    .trim_matches(|c| c == '"' || c == '\'' || c == '`')
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                cleaned.chars().take(46).collect()
+            };
+
+            if let Some(helper_path) = helper {
+                if let Ok(raw) = run_helper_completion(&helper_path, sys_prompt, &transcript, 32).await {
+                    let title = clean_title(&raw);
+                    if !title.is_empty() {
+                        let _ = tx.send(BgEvent::SessionTitleDone(title));
+                        return;
+                    }
+                }
+            }
+
+            let Some((base, model)) = main_conn else {
+                let _ = tx.send(BgEvent::SessionTitleErr("Helper model failed and no main model connected".into()));
+                return;
+            };
             let endpoint = format!("{}/chat/completions", base.trim_end_matches('/'));
             let payload = serde_json::json!({
                 "model": model,
                 "messages": [
-                    {
-                        "role": "system",
-                        "content": "Summarize the whole conversation into a concise, descriptive session title (3 to 7 words, max 46 characters). Return ONLY the title text with no quotes, prefix, or markdown."
-                    },
+                    {"role": "system", "content": sys_prompt},
                     {"role": "user", "content": transcript}
                 ],
                 "max_tokens": 32,
@@ -1429,14 +1534,7 @@ impl AppState {
                 Ok(r) if r.status().is_success() => {
                     if let Ok(v) = r.json::<serde_json::Value>().await {
                         let raw = v["choices"][0]["message"]["content"].as_str().unwrap_or("");
-                        let first_line = raw.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
-                        let cleaned = first_line
-                            .trim()
-                            .trim_matches(|c| c == '"' || c == '\'' || c == '`')
-                            .split_whitespace()
-                            .collect::<Vec<_>>()
-                            .join(" ");
-                        let title: String = cleaned.chars().take(46).collect();
+                        let title = clean_title(raw);
                         if !title.is_empty() {
                             let _ = tx.send(BgEvent::SessionTitleDone(title));
                             return;
@@ -1679,53 +1777,48 @@ pub async fn run_tui(cfg: AppConfig) -> Result<i32, String> {
     // Show startup neofetch card immediately on launch
     let initial_model = state
         .requested_model
-        .clone()
+        .as_deref()
+        .map(pretty_model_name)
         .or_else(|| {
             pick_default_gguf(&state.local_ggufs, None, state.ctx_size)
-                .and_then(|p| p.file_name().and_then(|s| s.to_str()).map(str::to_string))
+                .and_then(|p| p.file_name().and_then(|s| s.to_str()).map(pretty_model_name))
         })
         .unwrap_or_else(|| "auto-detecting...".into());
+    let rebar_tag = match detect_rebar() {
+        Some((true, _)) => " · ReBAR on",
+        Some((false, _)) => " · ReBAR off",
+        None => "",
+    };
     let hw = match (detect_free_vram_gb(), detect_vram_gb(), detect_free_ram_gb()) {
         (Some(free_v), Some(tot_v), Some(free_r)) => {
-            format!("{free_v:.1}/{tot_v:.1} GiB VRAM · {free_r:.1} GiB RAM free")
+            format!("{free_v:.1}/{tot_v:.1} GiB VRAM · {free_r:.1} GiB RAM{rebar_tag}")
         }
-        (Some(free_v), Some(tot_v), None) => format!("{free_v:.1}/{tot_v:.1} GiB VRAM free"),
+        (Some(free_v), Some(tot_v), None) => format!("{free_v:.1}/{tot_v:.1} GiB VRAM{rebar_tag}"),
         (_, _, Some(free_r)) => format!("CPU · {free_r:.1} GiB RAM free"),
         _ => "CPU / RAM".into(),
     };
-    let mode_lbl = match &state.persona {
-        Some(p) => format!("{} ({})", p.name, state.mode.name()),
-        None => state.mode.name().to_string(),
-    };
-    let (docs, chunks) = state.kb.lock().map(|k| k.stats()).unwrap_or((0, 0));
-    let rag_lbl = if state.rag_enabled { "on" } else { "off" };
-    let web_lbl = if std::env::var("SEARXNG_URL").map(|s| !s.trim().is_empty()).unwrap_or(false) {
-        "SearXNG ready"
-    } else {
-        "DuckDuckGo ready"
-    };
-    let cwd = std::env::current_dir()
+    let cwd_name = std::env::current_dir()
         .ok()
         .and_then(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()))
         .unwrap_or_else(|| ".".into());
+    let cwd = match &state.persona {
+        Some(p) => format!("{cwd_name}  (persona: {})", p.name),
+        None => cwd_name,
+    };
     let backend_lbl = if let Some(u) = &state.requested_base_url {
         format!("external ({u})")
     } else {
         match state.runtime {
-            PreferredRuntime::Vllm => "vllm (fallback: llama-server)".into(),
+            PreferredRuntime::Vllm => "vllm -> llama-server".into(),
             PreferredRuntime::LlamaServer => "llama-server".into(),
             PreferredRuntime::Auto => "auto (vllm / llama-server)".into(),
         }
     };
     state.push_log(LogEntry::Neofetch {
-        state_str: "Connecting to local LLM...".into(),
         model: initial_model,
         backend: backend_lbl,
         context: format!("{} tokens (auto)", state.ctx_size),
         hardware: hw,
-        mode_str: mode_lbl,
-        kb: format!("{docs} docs / {chunks} chunks (RAG {rag_lbl})"),
-        web: web_lbl.into(),
         cwd,
     });
 
@@ -1811,19 +1904,14 @@ fn entries_to_lines(entries: Vec<LogEntry>, in_code: &mut bool) -> Vec<Line<'sta
                 ]));
             }
             LogEntry::Neofetch {
-                state_str,
                 model,
                 backend,
                 context,
                 hardware,
-                mode_str,
-                kb,
-                web,
                 cwd,
             } => {
                 *in_code = false;
                 let logo = [
-                    "                     ",
                     "                     ",
                     "     _   ,_,   _     ",
                     "    / `'=) (='` \\    ",
@@ -1831,21 +1919,13 @@ fn entries_to_lines(entries: Vec<LogEntry>, in_code: &mut bool) -> Vec<Line<'sta
                     "   `      \"      `   ",
                     "                     ",
                     "                     ",
-                    "                     ",
-                    "                     ",
-                    "                     ",
                 ];
                 let info = [
                     vec![
                         Span::styled("✦ Monarch ", Style::default().fg(Color::LightCyan).add_modifier(Modifier::BOLD)),
                         Span::styled(format!("v{}", env!("CARGO_PKG_VERSION")), Style::default().fg(Color::DarkGray)),
-                        Span::styled("  Shadow Monarch", Style::default().fg(Color::DarkGray)),
                     ],
-                    vec![Span::styled("──────────────────────────────────────", Style::default().fg(Color::DarkGray))],
-                    vec![
-                        Span::styled("State     ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-                        Span::styled(state_str, Style::default().fg(Color::Yellow)),
-                    ],
+                    vec![Span::styled("──────────────────────────────────", Style::default().fg(Color::DarkGray))],
                     vec![
                         Span::styled("Model     ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
                         Span::styled(model, Style::default().fg(Color::LightGreen)),
@@ -1861,18 +1941,6 @@ fn entries_to_lines(entries: Vec<LogEntry>, in_code: &mut bool) -> Vec<Line<'sta
                     vec![
                         Span::styled("Hardware  ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
                         Span::raw(hardware),
-                    ],
-                    vec![
-                        Span::styled("Mode      ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-                        Span::styled(mode_str, Style::default().fg(Color::Green)),
-                    ],
-                    vec![
-                        Span::styled("KB / RAG  ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-                        Span::styled(kb, Style::default().fg(Color::Yellow)),
-                    ],
-                    vec![
-                        Span::styled("Web       ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-                        Span::styled(web, Style::default().fg(Color::LightBlue)),
                     ],
                     vec![
                         Span::styled("CWD       ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
@@ -2021,13 +2089,14 @@ fn handle_bg_event(state: &mut AppState, ev: BgEvent) {
                 return;
             };
             let disp = gguf_name.clone().unwrap_or_else(|| m.clone());
+            let clean_disp = pretty_model_name(&disp);
             if managed && let Some(g) = gguf_name {
                 save_config(Some(&g), None);
             }
             state.model = Some(m);
-            state.model_display = Some(disp.clone());
+            state.model_display = Some(disp);
             let b_label = if managed { "llama-server · Vulkan" } else { &base_url };
-            state.push_log(LogEntry::Info(format!("✓ Ready · {disp} ({b_label})")));
+            state.push_log(LogEntry::Info(format!("✓ Ready · {clean_disp} ({b_label})")));
         }
         BgEvent::ConnectErr(e) => {
             state.status_note.clear();
@@ -3472,7 +3541,7 @@ fn draw_ui(f: &mut ratatui::Frame, state: &AppState) {
         .style(Style::default().fg(Color::DarkGray).bg(Color::Reset));
     f.render_widget(bottom_rule, bottom_chunks[2]);
 
-    // Status bar: left-aligned state + right-aligned contextual hints
+    // Status bar: left-aligned hints/activity + right-aligned live stats
     let used = state.current_context_tokens();
     let pct = if state.ctx_size > 0 {
         ((used * 100) / state.ctx_size).min(100)
@@ -3495,7 +3564,7 @@ fn draw_ui(f: &mut ratatui::Frame, state: &AppState) {
     const ARROWS: &[&str] = &[">  ", ">> ", ">>>", " >>", "  >", "   "];
     const LINE: &[&str] = &["|", "/", "-", "\\"];
 
-    let mut left_spans: Vec<Span<'_>> = if !state.status_note.is_empty() {
+    let left_spans: Vec<Span<'_>> = if !state.status_note.is_empty() {
         let note = state.status_note.as_str();
         let (sym, color) = if note.starts_with("searching web") {
             (PIE[(state.tick / 3) % PIE.len()], Color::LightBlue)
@@ -3514,18 +3583,25 @@ fn draw_ui(f: &mut ratatui::Frame, state: &AppState) {
         } else {
             (BRAILLE[(state.tick / 2) % BRAILLE.len()], Color::Cyan)
         };
-        vec![Span::styled(
+        let mut s = vec![Span::styled(
             format!("{sym} {note}"),
             Style::default().fg(color).add_modifier(Modifier::BOLD),
-        )]
-    } else if let Some(name) = state.model_display.as_deref().or(state.model.as_deref()) {
-        let clean = name.strip_suffix(".gguf").unwrap_or(name);
-        vec![
-            Span::styled("● ", Style::default().fg(Color::LightGreen)),
-            Span::styled(clean, Style::default().add_modifier(Modifier::BOLD)),
-        ]
+        )];
+        if state.busy {
+            s.push(Span::styled(" · esc/ctrl+c cancel", Style::default().fg(Color::DarkGray)));
+        }
+        s
     } else {
-        vec![Span::styled("○ offline", Style::default().fg(Color::LightRed))]
+        let hints_str = if !matches!(state.overlay, Overlay::None) {
+            "↑/↓ move · pgup/dn · enter select · esc close"
+        } else if state.input.starts_with('/') && !state.input.contains(' ') {
+            "↑/↓ select · tab complete · esc clear"
+        } else if !state.input.is_empty() {
+            "enter send · shift+enter newline · esc clear"
+        } else {
+            "ctrl+k cmds · ctrl+o models · ctrl+r sessions · shift+tab mode"
+        };
+        vec![Span::styled(hints_str, Style::default().fg(Color::DarkGray))]
     };
 
     let mode_color = match state.mode {
@@ -3537,25 +3613,35 @@ fn draw_ui(f: &mut ratatui::Frame, state: &AppState) {
         AgentMode::Auto => Color::LightRed,
     };
 
+    let mut right_spans: Vec<Span<'_>> = if let Some(name) = state.model_display.as_deref().or(state.model.as_deref()) {
+        let clean = pretty_model_name(name);
+        vec![
+            Span::styled("● ", Style::default().fg(Color::LightGreen)),
+            Span::styled(clean, Style::default().add_modifier(Modifier::BOLD)),
+        ]
+    } else {
+        vec![Span::styled("○ offline", Style::default().fg(Color::LightRed))]
+    };
+
     let (docs, _) = state.kb.lock().map(|k| k.stats()).unwrap_or((0, 0));
-    left_spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
-    left_spans.push(Span::styled(
+    right_spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
+    right_spans.push(Span::styled(
         state.mode.badge(),
         Style::default().fg(mode_color).add_modifier(Modifier::BOLD),
     ));
-    left_spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
-    left_spans.push(Span::styled(
+    right_spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
+    right_spans.push(Span::styled(
         format!("ctx {}/{} ({pct}%)", format_tokens(used), format_tokens(state.ctx_size)),
         Style::default().fg(ctx_color),
     ));
-    left_spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
-    left_spans.push(if state.rag_enabled {
+    right_spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
+    right_spans.push(if state.rag_enabled {
         Span::styled(format!("RAG on ({docs})"), Style::default().fg(Color::Green))
     } else {
         Span::styled("RAG off", Style::default().fg(Color::DarkGray))
     });
 
-    if area.width >= 105 {
+    if area.width >= 115 {
         let backend_tag = if state.is_managed {
             "vulkan"
         } else if let Some(u) = &state.base_url {
@@ -3563,37 +3649,31 @@ fn draw_ui(f: &mut ratatui::Frame, state: &AppState) {
         } else {
             "offline"
         };
-        left_spans.push(Span::styled(
+        right_spans.push(Span::styled(
             format!(" · {backend_tag}"),
             Style::default().fg(Color::DarkGray),
         ));
     }
 
-    let hints_str = if state.busy {
-        "ctrl+c / esc cancel"
-    } else if !matches!(state.overlay, Overlay::None) {
-        "↑/↓ move · pgup/dn · enter select · esc close"
-    } else if state.input.starts_with('/') && !state.input.contains(' ') {
-        "↑/↓ select · tab complete · esc clear"
-    } else if !state.input.is_empty() {
-        "enter send · shift+enter newline · esc clear"
-    } else {
-        "ctrl+k cmds · ctrl+o models · ctrl+r sessions · ctrl+y copy"
-    };
-
     let left_line = Line::from(left_spans);
+    let right_line = Line::from(right_spans);
     let left_w = left_line.width();
-    let hints_w = hints_str.chars().count();
+    let right_w = right_line.width();
     let total_w = bottom_chunks[3].width as usize;
 
-    let status_line = if left_w + 2 + hints_w <= total_w {
-        let pad = total_w - left_w - hints_w;
+    let status_line = if left_w + 2 + right_w <= total_w {
+        let pad = total_w - left_w - right_w;
         let mut spans = left_line.spans;
         spans.push(Span::raw(" ".repeat(pad)));
-        spans.push(Span::styled(hints_str, Style::default().fg(Color::DarkGray)));
+        spans.extend(right_line.spans);
+        Line::from(spans)
+    } else if right_w <= total_w {
+        let pad = total_w - right_w;
+        let mut spans = vec![Span::raw(" ".repeat(pad))];
+        spans.extend(right_line.spans);
         Line::from(spans)
     } else {
-        left_line
+        right_line
     };
 
     f.render_widget(

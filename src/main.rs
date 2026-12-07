@@ -2,6 +2,7 @@
 
 mod agent;
 mod backend;
+mod butler;
 mod commands;
 mod markdown;
 mod personas;
@@ -93,6 +94,19 @@ enum SubCmd {
         #[command(subcommand)]
         action: PersonaCmd,
     },
+    /// Butler: tidy loose files in the current or specified folder
+    Tidy {
+        /// Folder path to tidy (defaults to current directory)
+        path: Option<PathBuf>,
+        /// Preview planned moves without modifying files
+        #[arg(long)]
+        dry_run: bool,
+        /// Apply moves without asking for confirmation
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
+    /// Generate rough VRAM/RAM memory configs for all detected GGUF models
+    MemConfig,
 }
 
 #[derive(Copy, Clone, ValueEnum)]
@@ -441,6 +455,84 @@ fn run_persona_cmd(action: PersonaCmd) -> i32 {
     }
 }
 
+fn run_mem_config_cmd() -> i32 {
+    match backend::generate_and_save_mem_configs() {
+        Ok((path, cfgs)) => {
+            println!("Saved {} model memory config(s) to {}", cfgs.len(), path.display());
+            for c in cfgs {
+                println!(
+                    "  {:<44} {:>5.2}G  {:<10} ctx={:<5} ngl={:<2} kv={} {}",
+                    c.model,
+                    c.size_gb,
+                    c.tier,
+                    c.ctx_size,
+                    c.gpu_layers,
+                    c.kv_cache_type,
+                    if c.no_mmap { "no-mmap" } else { "mmap" }
+                );
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("Error generating mem configs: {e}");
+            1
+        }
+    }
+}
+
+fn run_tidy_cmd(path: Option<PathBuf>, dry_run: bool, yes: bool) -> i32 {
+    let target = path.unwrap_or_else(|| {
+        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+    });
+    let moves = match butler::plan_tidy(&target) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            return 1;
+        }
+    };
+    if moves.is_empty() {
+        println!("Folder is already tidy: {}", target.display());
+        return 0;
+    }
+    println!("Butler plan for {} ({} file(s)):", target.display(), moves.len());
+    for mv in &moves {
+        let from_n = mv.from.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        let to_n = mv.to.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        println!("  {} -> {}/{}", from_n, mv.category, to_n);
+    }
+    if dry_run {
+        return 0;
+    }
+    if !yes {
+        use std::io::Write;
+        print!("Apply these moves? [y/N] ");
+        let _ = std::io::stdout().flush();
+        let mut ans = String::new();
+        if std::io::stdin().read_line(&mut ans).is_err()
+            || !matches!(ans.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+        {
+            println!("Cancelled.");
+            return 0;
+        }
+    }
+    match butler::apply_tidy(&moves) {
+        Ok(counts) => {
+            let summary = counts
+                .into_iter()
+                .map(|(cat, n)| format!("{cat} ({n})"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            println!("Tidied {} file(s): {summary}", moves.len());
+            0
+        }
+        Err(e) => {
+            eprintln!("Error: {e}");
+            1
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() {
     backend::apply_saved_env_overrides();
@@ -450,6 +542,8 @@ async fn main() {
         let code = match cmd {
             SubCmd::List { what } => run_list(what).await,
             SubCmd::Persona { action } => run_persona_cmd(action),
+            SubCmd::Tidy { path, dry_run, yes } => run_tidy_cmd(path, dry_run, yes),
+            SubCmd::MemConfig => run_mem_config_cmd(),
         };
         std::process::exit(code);
     }

@@ -189,6 +189,24 @@ pub const COMMANDS: &[CommandSpec] = &[
         details: "Opens an interactive env var editor, or set/unset directly with /env KEY=VAL or /env unset KEY.",
     },
     CommandSpec {
+        name: "/tidy",
+        usage: "/tidy [apply] [path]",
+        category: "Model & Session",
+        summary: "Butler: preview or tidy loose files in a folder",
+        aliases: &["/butler"],
+        takes_arg: false,
+        details: "Preview with /tidy [path] (defaults to current folder), then run /tidy apply [path] to move files into category folders.",
+    },
+    CommandSpec {
+        name: "/mem-config",
+        usage: "/mem-config",
+        category: "Model & Session",
+        summary: "Generate per-model VRAM/RAM memory configs for all detected GGUFs",
+        aliases: &[],
+        takes_arg: false,
+        details: "Probes free VRAM/RAM and writes mem_configs.json for every detected .gguf model.",
+    },
+    CommandSpec {
         name: "/copy",
         usage: "/copy",
         category: "Model & Session",
@@ -518,6 +536,65 @@ pub fn parse_quant(name: &str) -> String {
     String::new()
 }
 
+pub fn pretty_model_name(raw: &str) -> String {
+    let stem = raw
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(raw)
+        .strip_suffix(".gguf")
+        .unwrap_or(raw);
+    let quant = parse_quant(stem);
+    let cleaned = if quant.is_empty() {
+        stem.to_string()
+    } else {
+        let up = stem.to_ascii_uppercase();
+        if let Some(idx) = up.find(&quant) {
+            format!("{}{}", &stem[..idx], &stem[idx + quant.len()..])
+        } else {
+            stem.to_string()
+        }
+    };
+    let mut parts: Vec<String> = Vec::new();
+    for tok in cleaned.split(['-', '_']) {
+        let tok = tok.trim_matches('.');
+        let low = tok.to_ascii_lowercase();
+        if tok.is_empty()
+            || matches!(
+                low.as_str(),
+                "huihui"
+                    | "bartowski"
+                    | "unsloth"
+                    | "abliterated"
+                    | "instruct"
+                    | "it"
+                    | "qat"
+                    | "hf"
+                    | "gguf"
+                    | "meta"
+            )
+            || low.starts_with("q4")
+            || low.starts_with("q5")
+            || low.starts_with("q6")
+            || low.starts_with("q8")
+            || low.starts_with("q3")
+            || low.starts_with("iq4")
+        {
+            continue;
+        }
+        parts.push(tok.to_string());
+    }
+    let base = if parts.is_empty() {
+        stem.to_string()
+    } else {
+        parts.join(" ")
+    };
+    if quant.is_empty() {
+        base
+    } else {
+        format!("{base} ({quant})")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -550,5 +627,17 @@ mod tests {
         assert_eq!(AgentMode::from_name("research").unwrap().rag_top_k(), 6);
         assert_eq!(AgentMode::Chat.next(), AgentMode::Research);
         assert_eq!(AgentMode::Auto.next(), AgentMode::Chat);
+    }
+
+    #[test]
+    fn formats_clean_model_names() {
+        assert_eq!(
+            pretty_model_name("Huihui-Qwen3.5-9B-abliterated.Q4_K_S.gguf"),
+            "Qwen3.5 9B (Q4_K_S)"
+        );
+        assert_eq!(
+            pretty_model_name("gemma-4-12B-it-QAT-Q4_0.gguf"),
+            "gemma 4 12B (Q4_0)"
+        );
     }
 }

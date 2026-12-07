@@ -25,7 +25,7 @@ pub struct Persona {
     pub builtin: bool,
 }
 
-pub const INBUILT_PROMPT_KEYS: &[&str] = &["monarch", "igris", "beru", "architect", "scribe"];
+pub const INBUILT_PROMPT_KEYS: &[&str] = &["monarch", "igris", "beru", "architect", "scribe", "butler"];
 
 pub fn inbuilt_prompt_text(key: &str) -> Option<&'static str> {
     match key.trim().to_ascii_lowercase().as_str() {
@@ -43,6 +43,9 @@ pub fn inbuilt_prompt_text(key: &str) -> Option<&'static str> {
         ),
         "scribe" | "organizer" => Some(
             "You are Scribe, organizer of knowledge and documentation. Present findings cleanly using Markdown tables, checklists, and concise summaries.",
+        ),
+        "butler" | "tidy" => Some(
+            "You are Butler, meticulous caretaker of the user's filesystem. Inspect directories before moving files, avoid touching project source trees or hidden files, and summarize every change clearly.",
         ),
         _ => None,
     }
@@ -128,6 +131,16 @@ pub fn builtin_personas() -> Vec<Persona> {
             ctx_size: None,
             builtin: true,
         },
+        Persona {
+            name: "butler".into(),
+            description: "Meticulous filesystem & folder organizer".into(),
+            model: None,
+            mode: AgentMode::Organize,
+            builtin_prompt: Some("butler".into()),
+            custom_prompt: None,
+            ctx_size: None,
+            builtin: true,
+        },
     ]
 }
 
@@ -174,7 +187,7 @@ pub fn resolve_persona(name: &str) -> Option<Persona> {
         .find(|p| p.name.eq_ignore_ascii_case(&q))
 }
 
-pub const RESERVED_PERSONA_NAMES: &[&str] = &["list", "persona", "help"];
+pub const RESERVED_PERSONA_NAMES: &[&str] = &["list", "persona", "tidy", "mem-config", "help"];
 
 fn clean_opt(opt: Option<String>) -> Option<String> {
     opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())

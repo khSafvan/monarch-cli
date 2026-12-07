@@ -8,7 +8,8 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 use walkdir::WalkDir;
 
-const SERVER_LOG: &str = "/tmp/alfred-llama-server.log";
+const SERVER_LOG: &str = "/tmp/monarch-llama-server.log";
+const VLLM_LOG: &str = "/tmp/monarch-vllm.log";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AisuraConfig {
@@ -30,6 +31,7 @@ pub fn data_dir() -> PathBuf {
 
 pub const KNOWN_ENV_KEYS: &[&str] = &[
     "MONARCH_RUNTIME",
+    "MONARCH_VLLM_BIN",
     "MONARCH_MODELS_DIR",
     "MONARCH_CTX_SIZE",
     "LOCAL_LLM_BASE_URL",
@@ -38,8 +40,163 @@ pub const KNOWN_ENV_KEYS: &[&str] = &[
     "SEARXNG_URL",
 ];
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelMemConfig {
+    pub model: String,
+    pub size_gb: f64,
+    pub tier: String,
+    pub ctx_size: usize,
+    pub gpu_layers: i32,
+    pub kv_cache_type: String,
+    pub no_mmap: bool,
+    pub flash_attn: bool,
+}
+
+pub fn mem_configs_path() -> PathBuf {
+    data_dir().join("mem_configs.json")
+}
+
+pub fn load_mem_configs() -> Vec<ModelMemConfig> {
+    fs::read_to_string(mem_configs_path())
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+pub fn find_mem_config(model_path: &Path) -> Option<ModelMemConfig> {
+    let fname = model_path.file_name()?.to_str()?;
+    load_mem_configs()
+        .into_iter()
+        .find(|c| c.model.eq_ignore_ascii_case(fname))
+}
+
+pub fn generate_mem_configs_for_models(
+    models: &[PathBuf],
+    free_vram_gb: Option<f64>,
+    free_ram_gb: Option<f64>,
+) -> Vec<ModelMemConfig> {
+    let vram_budget = free_vram_gb.unwrap_or(0.0);
+    let ram_budget = free_ram_gb.unwrap_or(0.0);
+    models
+        .iter()
+        .map(|p| {
+            let name = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("model.gguf")
+                .to_string();
+            let bytes = fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+            let size_gb = (bytes as f64 / (1024.0 * 1024.0 * 1024.0) * 100.0).round() / 100.0;
+            let ctx_size = calculate_safe_context_from_resources(Some(p), free_vram_gb, free_ram_gb);
+            let gpu_layers =
+                calculate_hybrid_gpu_layers_from_resources(Some(p), free_vram_gb, ctx_size);
+            let kv_tight = free_vram_gb.is_some_and(|v| v < size_gb + 2.2);
+            let kv_cache_type = if kv_tight { "q4_0" } else { "q8_0" }.to_string();
+            let tier = if free_vram_gb.is_some() && gpu_layers == 99 {
+                "VRAM".to_string()
+            } else if size_gb <= vram_budget + (ram_budget - 2.0).max(0.0) {
+                "VRAM + RAM".to_string()
+            } else {
+                "Tight / Slow".to_string()
+            };
+            ModelMemConfig {
+                model: name,
+                size_gb,
+                tier,
+                ctx_size,
+                gpu_layers,
+                kv_cache_type,
+                no_mmap: gpu_layers < 99,
+                flash_attn: true,
+            }
+        })
+        .collect()
+}
+
+pub fn generate_and_save_mem_configs() -> Result<(PathBuf, Vec<ModelMemConfig>), String> {
+    let models = find_local_ggufs(&default_models_dir());
+    let cfgs = generate_mem_configs_for_models(&models, detect_free_vram_gb(), detect_free_ram_gb());
+    let path = mem_configs_path();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let json = serde_json::to_string_pretty(&cfgs).map_err(|e| e.to_string())?;
+    fs::write(&path, json).map_err(|e| e.to_string())?;
+    Ok((path, cfgs))
+}
+
 pub fn env_path() -> PathBuf {
     data_dir().join("env.json")
+}
+
+pub fn helper_dir() -> PathBuf {
+    data_dir().join("helper")
+}
+
+pub fn find_helper_gguf() -> Option<PathBuf> {
+    let dir = helper_dir();
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file() && is_usable_gguf(&p) {
+                return Some(p);
+            }
+        }
+    }
+    for p in find_local_ggufs(&default_models_dir()) {
+        let low = p
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if low.contains("0.5b") || low.contains("0.6b") || low.contains("360m") || low.contains("135m") {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// Temporarily loads the tiny helper GGUF on CPU/RAM (port 1235), runs one short
+/// completion, and immediately unloads the server when done.
+pub async fn run_helper_completion(
+    helper_gguf: &Path,
+    system_prompt: &str,
+    user_prompt: &str,
+    max_tokens: usize,
+) -> Result<String, String> {
+    let mut srv = ManagedLlamaServer::new(1235, 2048, 0);
+    let base = srv.start_fixed_layers(helper_gguf, 30).await?;
+    let endpoint = format!("{}/chat/completions", base.trim_end_matches('/'));
+    let payload = serde_json::json!({
+        "model": "helper",
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt}
+        ],
+        "max_tokens": max_tokens,
+        "temperature": 0.2
+    });
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let res = client.post(&endpoint).json(&payload).send().await;
+    srv.stop();
+    let resp = res.map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("Helper HTTP {}", resp.status()));
+    }
+    let v: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+    let text = v["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if text.is_empty() {
+        Err("Helper returned empty response".into())
+    } else {
+        Ok(text)
+    }
 }
 
 pub fn load_env_overrides() -> std::collections::BTreeMap<String, String> {
@@ -149,7 +306,9 @@ fn is_usable_gguf(p: &Path) -> bool {
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    !low.contains("mmproj") && !low.starts_with("downloading_")
+    !low.contains("mmproj")
+        && !low.contains("embed")
+        && !low.starts_with("downloading_")
 }
 
 const SCAN_SKIP_DIRS: &[&str] = &[
@@ -302,6 +461,49 @@ pub fn detect_free_vram_gb() -> Option<f64> {
     detect_vram_gb()
 }
 
+pub fn parse_rebar_from_resource(raw: &str) -> Option<(bool, f64)> {
+    let mut max_bytes: u64 = 0;
+    for line in raw.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(s_hex), Some(e_hex), Some(f_hex)) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        let Ok(start) = u64::from_str_radix(s_hex.trim_start_matches("0x"), 16) else {
+            continue;
+        };
+        let Ok(end) = u64::from_str_radix(e_hex.trim_start_matches("0x"), 16) else {
+            continue;
+        };
+        let Ok(flags) = u64::from_str_radix(f_hex.trim_start_matches("0x"), 16) else {
+            continue;
+        };
+        // Ignore I/O ports (0x100) and empty slots; look at memory BARs (0x200).
+        if start > 0 && end >= start && (flags & 0x200) != 0 {
+            let size = end.saturating_sub(start).saturating_add(1);
+            max_bytes = max_bytes.max(size);
+        }
+    }
+    if max_bytes == 0 {
+        return None;
+    }
+    let gb = max_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+    Some((max_bytes >= 512 * 1024 * 1024, gb))
+}
+
+pub fn detect_rebar() -> Option<(bool, f64)> {
+    let drm = Path::new("/sys/class/drm");
+    let entries = fs::read_dir(drm).ok()?;
+    for entry in entries.flatten() {
+        let res_path = entry.path().join("device/resource");
+        if let Ok(raw) = fs::read_to_string(res_path)
+            && let Some(res) = parse_rebar_from_resource(&raw)
+        {
+            return Some(res);
+        }
+    }
+    None
+}
+
 pub fn detect_free_ram_gb() -> Option<f64> {
     let raw = fs::read_to_string("/proc/meminfo").ok()?;
     for line in raw.lines() {
@@ -335,7 +537,9 @@ fn tool_score(name: &str) -> i32 {
 }
 
 pub fn rank_ggufs(models: &[PathBuf], vram_gb: Option<f64>, ctx_size: usize) -> Vec<PathBuf> {
-    let budget_gb = vram_gb.unwrap_or(12.0) - 1.5;
+    let vram_budget = vram_gb.unwrap_or(0.0) - 1.0;
+    let ram_budget = detect_free_ram_gb().unwrap_or(0.0) - 2.0;
+    let hybrid_budget = vram_budget.max(0.0) + ram_budget.max(0.0);
     let kv_est_gb = ((ctx_size as f64 / 16384.0) * 1.5).max(0.8);
 
     let mut scored: Vec<(u8, i32, u64, PathBuf)> = models
@@ -343,7 +547,14 @@ pub fn rank_ggufs(models: &[PathBuf], vram_gb: Option<f64>, ctx_size: usize) -> 
         .map(|p| {
             let bytes = fs::metadata(p).map(|m| m.len()).unwrap_or(0);
             let size_gb = bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-            let fits = if (size_gb + kv_est_gb) <= budget_gb { 1 } else { 0 };
+            let need = size_gb + kv_est_gb;
+            let fits = if vram_gb.is_some() && need <= vram_budget {
+                2
+            } else if need <= hybrid_budget {
+                1
+            } else {
+                0
+            };
             let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
             (fits, tool_score(name), bytes, p.clone())
         })
@@ -403,6 +614,54 @@ pub fn calculate_safe_context_from_resources(
 
 pub fn calculate_safe_context(gguf_path: Option<&Path>, vram_gb: Option<f64>) -> usize {
     calculate_safe_context_from_resources(gguf_path, vram_gb, detect_free_ram_gb())
+}
+
+fn estimate_total_layers(model_gb: f64, model_name: &str) -> i32 {
+    let low = model_name.to_ascii_lowercase();
+    if low.contains("1b") || low.contains("2b") || low.contains("3b") || model_gb <= 3.5 {
+        28
+    } else if low.contains("7b") || low.contains("8b") || low.contains("9b") || model_gb <= 6.5 {
+        32
+    } else if low.contains("12b") || low.contains("14b") || model_gb <= 10.5 {
+        40
+    } else {
+        64
+    }
+}
+
+pub fn calculate_hybrid_gpu_layers_from_resources(
+    gguf_path: Option<&Path>,
+    free_vram_gb: Option<f64>,
+    ctx_size: usize,
+) -> i32 {
+    let Some(vram) = free_vram_gb else {
+        return 0;
+    };
+    let model_gb = gguf_path
+        .and_then(|p| fs::metadata(p).ok())
+        .map(|m| m.len() as f64 / (1024.0 * 1024.0 * 1024.0))
+        .unwrap_or(6.5);
+    let model_name = gguf_path
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let kv_gb = (ctx_size as f64 / 1024.0) * estimate_kv_gb_per_1k(model_gb, model_name);
+    let headroom = 1.0;
+
+    if vram >= model_gb + kv_gb + headroom {
+        return 99;
+    }
+    let vram_for_weights = (vram - kv_gb - headroom).max(0.0);
+    if vram_for_weights <= 0.25 {
+        return 0;
+    }
+    let total_layers = estimate_total_layers(model_gb, model_name);
+    let ratio = (vram_for_weights / model_gb).clamp(0.0, 1.0);
+    ((ratio * total_layers as f64).floor() as i32).clamp(0, total_layers)
+}
+
+pub fn calculate_hybrid_gpu_layers(gguf_path: Option<&Path>, ctx_size: usize) -> i32 {
+    calculate_hybrid_gpu_layers_from_resources(gguf_path, detect_free_vram_gb(), ctx_size)
 }
 
 pub fn pick_default_gguf(
@@ -482,42 +741,52 @@ impl ManagedLlamaServer {
         timeout_s: u64,
     ) -> Result<String, String> {
         if matches!(runtime, PreferredRuntime::Vllm | PreferredRuntime::Auto)
-            && let Some(url) = self.try_start_uv_vllm(model_path, 25).await
+            && let Some(url) = self.try_start_uv_vllm(model_path, 60).await
         {
             return Ok(url);
         }
         self.start(model_path, timeout_s).await
     }
 
+    fn find_vllm_bin() -> Option<PathBuf> {
+        if let Ok(custom) = std::env::var("MONARCH_VLLM_BIN") {
+            let p = PathBuf::from(custom.trim());
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        if let Ok(out) = Command::new("which").arg("vllm").output()
+            && out.status.success()
+            && let Ok(s) = String::from_utf8(out.stdout)
+        {
+            let p = PathBuf::from(s.trim());
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        let mut candidates = Vec::new();
+        if let Some(home) = dirs::home_dir() {
+            candidates.push(home.join(".local/share/uv/tools/vllm/bin/vllm"));
+            candidates.push(home.join(".local/bin/vllm"));
+        }
+        candidates.push(PathBuf::from(".venv/bin/vllm"));
+        candidates.into_iter().find(|p| p.is_file())
+    }
+
     async fn try_start_uv_vllm(&mut self, model_path: &Path, timeout_s: u64) -> Option<String> {
-        // Check if `vllm` is directly on PATH or installed as a uv tool without triggering network downloads.
-        let has_vllm = Command::new("which")
-            .arg("vllm")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
+        let exe = Self::find_vllm_bin()?;
+        let args: Vec<String> = vec![
+            "serve".into(),
+            model_path.to_string_lossy().into_owned(),
+            "--host".into(),
+            "127.0.0.1".into(),
+            "--port".into(),
+            "8000".into(),
+            "--max-model-len".into(),
+            self.ctx_size.to_string(),
+        ];
 
-        let (exe, args): (&str, Vec<String>) = if has_vllm {
-            (
-                "vllm",
-                vec![
-                    "serve".into(),
-                    model_path.to_string_lossy().into_owned(),
-                    "--host".into(),
-                    "127.0.0.1".into(),
-                    "--port".into(),
-                    "8000".into(),
-                    "--max-model-len".into(),
-                    self.ctx_size.to_string(),
-                ],
-            )
-        } else {
-            return None;
-        };
-
-        let log_file = fs::File::create(SERVER_LOG).ok()?;
+        let log_file = fs::File::create(VLLM_LOG).ok()?;
         let log_err = log_file.try_clone().ok()?;
         let child = Command::new(exe)
             .args(&args)
@@ -554,8 +823,38 @@ impl ManagedLlamaServer {
         None
     }
 
+    pub async fn start_fixed_layers(
+        &mut self,
+        model_path: &Path,
+        timeout_s: u64,
+    ) -> Result<String, String> {
+        let fixed = self.gpu_layers;
+        let res = self.start_inner(model_path, timeout_s, Some(fixed)).await;
+        res
+    }
+
     pub async fn start(&mut self, model_path: &Path, timeout_s: u64) -> Result<String, String> {
+        self.start_inner(model_path, timeout_s, None).await
+    }
+
+    async fn start_inner(
+        &mut self,
+        model_path: &Path,
+        timeout_s: u64,
+        forced_layers: Option<i32>,
+    ) -> Result<String, String> {
         self.stop();
+        let mem_cfg = if forced_layers.is_none() {
+            find_mem_config(model_path)
+        } else {
+            None
+        };
+        self.gpu_layers = forced_layers.unwrap_or_else(|| {
+            mem_cfg
+                .as_ref()
+                .map(|c| c.gpu_layers)
+                .unwrap_or_else(|| calculate_hybrid_gpu_layers(Some(model_path), self.ctx_size))
+        });
 
         let threads = std::thread::available_parallelism()
             .map(|n| n.get().min(8))
@@ -577,7 +876,18 @@ impl ManagedLlamaServer {
             "--jinja".to_string(),
         ];
         let mut opt_args = base_args.clone();
-        opt_args.extend(["-fa", "on", "-ctk", "q8_0", "-ctv", "q8_0"].map(str::to_string));
+        let kv = mem_cfg
+            .as_ref()
+            .map(|c| c.kv_cache_type.as_str())
+            .unwrap_or("q8_0");
+        if mem_cfg.as_ref().is_none_or(|c| c.flash_attn) {
+            opt_args.extend(["-fa", "on", "-ctk", kv, "-ctv", kv].map(str::to_string));
+        } else {
+            opt_args.extend(["-ctk", kv, "-ctv", kv].map(str::to_string));
+        }
+        if mem_cfg.as_ref().map(|c| c.no_mmap).unwrap_or(self.gpu_layers < 99) {
+            opt_args.push("--no-mmap".to_string());
+        }
 
         let client = reqwest::Client::builder()
             .timeout(Duration::from_millis(1200))
@@ -667,6 +977,7 @@ mod tests {
     fn filters_mmproj_and_partial_ggufs() {
         assert!(!is_usable_gguf(Path::new("mmproj-model-f16.gguf")));
         assert!(!is_usable_gguf(Path::new("Huihui-Qwen3.5-9B-abliterated.mmproj-f16.gguf")));
+        assert!(!is_usable_gguf(Path::new("nomic-embed-text-v1.5.Q4_K_M.gguf")));
         assert!(!is_usable_gguf(Path::new("downloading_qwen.gguf")));
         assert!(is_usable_gguf(Path::new("gemma-4-12B-it-QAT-Q4_0.gguf")));
     }
@@ -679,5 +990,38 @@ mod tests {
         assert_eq!(high, 65536);
         let mid = calculate_safe_context_from_resources(None, Some(10.0), Some(16.0));
         assert!(mid >= 16384 && mid <= 65536);
+    }
+
+    #[test]
+    fn calculates_hybrid_vram_ram_gpu_layers() {
+        assert_eq!(calculate_hybrid_gpu_layers_from_resources(None, None, 16384), 0);
+        assert_eq!(calculate_hybrid_gpu_layers_from_resources(None, Some(16.0), 16384), 99);
+        let partial = calculate_hybrid_gpu_layers_from_resources(None, Some(5.0), 8192);
+        assert!(partial > 0 && partial < 99);
+    }
+
+    #[test]
+    fn parses_rebar_from_pci_resource() {
+        let on_raw = "0x000000f800000000 0x000000fbffffffff 0x000000000014220c\n";
+        let (on, gb) = parse_rebar_from_resource(on_raw).unwrap();
+        assert!(on);
+        assert!((gb - 16.0).abs() < 0.01);
+
+        let off_raw = "0x000000e000000000 0x000000e00fffffff 0x000000000014220c\n";
+        let (off, gb2) = parse_rebar_from_resource(off_raw).unwrap();
+        assert!(!off);
+        assert!((gb2 - 0.25).abs() < 0.01);
+    }
+
+    #[test]
+    fn generates_mem_configs_for_detected_models() {
+        let models = vec![
+            PathBuf::from("/tmp/gemma-4-12B-it-Q4_0.gguf"),
+            PathBuf::from("/tmp/qwen2.5-coder-7b-q4_k_m.gguf"),
+        ];
+        let cfgs = generate_mem_configs_for_models(&models, Some(11.5), Some(12.0));
+        assert_eq!(cfgs.len(), 2);
+        assert!(cfgs[0].ctx_size >= 4096);
+        assert_eq!(cfgs[0].gpu_layers, 99);
     }
 }
